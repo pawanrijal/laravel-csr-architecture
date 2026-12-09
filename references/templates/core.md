@@ -13,19 +13,18 @@ belongs.
 
 **Contents**
 
-1. Migration + Model
+1. Migration + Model (with owner scoping)
 2. Enum for status/type values
-3. Repository interface
-4. Repository (Eloquent implementation)
-5. Service provider binding
-6. Data Transfer Object (DTO)
-7. Service
-8. Policy
-9. Form Requests
-10. API Resource
-11. Controller (thin)
-12. Routes
-13. Config file for tunable values
+3. Repository (concrete, reads only)
+4. Data Transfer Object (only when warranted)
+5. Actions (one per write use case)
+6. Policy
+7. Form Requests (validation only)
+8. API Resource
+9. Controller (thin, authorizes in one place)
+10. Routes
+11. Config file for tunable values
+12. Optional: repository interface
 
 ## 1. Migration + Model
 
@@ -50,7 +49,7 @@ return new class extends Migration
             $table->date('due_date');
             $table->timestamps();
 
-            // Lists are always scoped to a user, so index (user_id, <filter/sort column>).
+            // Lists are always scoped to an owner, so index (user_id, <filter/sort column>).
             $table->index(['user_id', 'status']);
             $table->index(['user_id', 'due_date']);
             $table->index(['user_id', 'amount_cents']);
@@ -65,21 +64,47 @@ return new class extends Migration
 };
 ```
 
+Owner scoping lives in one reusable trait, so no repository hand-writes
+`where('user_id', ...)`. For team/organization tenancy, use the global-scope
+version in `templates/scoping-and-queries.md` instead.
+
+```php
+namespace App\Models\Concerns;
+
+use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+trait OwnedByUser
+{
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function scopeOwnedBy(Builder $query, User $user): void
+    {
+        $query->where($this->qualifyColumn('user_id'), $user->id);
+    }
+}
+```
+
 ```php
 namespace App\Models;
 
 use App\Enums\InvoiceStatus;
+use App\Models\Concerns\OwnedByUser;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class Invoice extends Model
 {
-    use HasFactory;
+    use HasFactory, OwnedByUser;
 
     public const REFUND_WINDOW_DAYS = 14;
 
-    protected $fillable = ['user_id', 'client_id', 'status', 'amount_cents', 'due_date'];
+    protected $fillable = ['client_id', 'status', 'amount_cents', 'due_date'];
 
     protected function casts(): array
     {
@@ -89,11 +114,6 @@ class Invoice extends Model
         ];
     }
 
-    public function user(): BelongsTo
-    {
-        return $this->belongsTo(User::class);
-    }
-
     public function client(): BelongsTo
     {
         return $this->belongsTo(Client::class);
@@ -101,10 +121,10 @@ class Invoice extends Model
 }
 ```
 
-`user_id` is fillable because the Service sets it from the authenticated
-user. It never comes from client input, since only `$request->validated()`
-reaches the DTO and `user_id` isn't in the rules. Never pass
-`$request->all()` to `create()`.
+`user_id` is **not** fillable. Records are created through the owner's
+relationship (`$user->invoices()->create(...)`), which sets the foreign key
+itself, so client input can never reassign ownership. Add the inverse
+`invoices(): HasMany` to `User`.
 
 ## 2. Enum for status/type values
 
@@ -120,204 +140,181 @@ enum InvoiceStatus: string
 }
 ```
 
-## 3. Repository interface
+## 3. Repository (concrete, reads only)
+
+A plain class with no interface and no binding. The container injects it
+automatically. It owns the **read paths for one model**: owner scoping,
+eager loading, filters, page caps and caching. Writes don't go through it,
+because Actions persist the models they hold (§5).
+
+Add one only when a model has real query logic. A model that's only ever
+loaded by route model binding doesn't need a repository yet.
 
 ```php
-namespace App\Repositories\Interfaces;
+namespace App\Repositories;
 
+use App\Enums\InvoiceStatus;
 use App\Filters\QueryFilter;
 use App\Models\Invoice;
+use App\Models\User;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Collection;
 
-interface InvoiceRepositoryInterface
+class InvoiceRepository
 {
-    public function findById(int $id): ?Invoice;
-
-    public function paginateForUser(int $userId, QueryFilter $filter, ?int $perPage = null): LengthAwarePaginator;
-
-    public function create(array $data): Invoice;
-
-    public function update(Invoice $invoice, array $data): Invoice;
-
-    public function delete(Invoice $invoice): bool;
-}
-```
-
-## 4. Repository (Eloquent implementation)
-
-```php
-namespace App\Repositories\Eloquent;
-
-use App\Filters\QueryFilter;
-use App\Models\Invoice;
-use App\Repositories\Interfaces\InvoiceRepositoryInterface;
-use Illuminate\Contracts\Pagination\LengthAwarePaginator;
-
-class InvoiceRepository implements InvoiceRepositoryInterface
-{
-    public function findById(int $id): ?Invoice
-    {
-        return Invoice::query()->find($id);
-    }
-
-    public function paginateForUser(int $userId, QueryFilter $filter, ?int $perPage = null): LengthAwarePaginator
+    public function paginateFor(User $user, QueryFilter $filter, ?int $perPage = null): LengthAwarePaginator
     {
         $max = (int) config('invoices.max_per_page');
         $perPage = $perPage > 0 ? min($perPage, $max) : (int) config('invoices.default_per_page');
 
         // Eager load what InvoiceResource reads, so a page of invoices isn't N+1.
-        $query = Invoice::query()->with('client')->where('user_id', $userId);
+        $query = Invoice::query()->ownedBy($user)->with('client');
 
         return $filter->apply($query)->paginate($perPage);
     }
 
-    public function create(array $data): Invoice
+    /** @return Collection<int, Invoice> */
+    public function dueForReminder(): Collection
     {
-        return Invoice::query()->create($data);
-    }
-
-    public function update(Invoice $invoice, array $data): Invoice
-    {
-        $invoice->update($data);
-
-        return $invoice->fresh();
-    }
-
-    public function delete(Invoice $invoice): bool
-    {
-        return (bool) $invoice->delete();
+        return Invoice::query()
+            ->with('user')
+            ->where('status', InvoiceStatus::Pending)
+            ->whereDate('due_date', '<', now())
+            ->get();
     }
 }
 ```
 
-## 5. Service provider binding
+`dueForReminder()` is unscoped on purpose because a scheduled command calls
+it for every user. Name unscoped methods so the missing owner is obvious.
 
-```php
-namespace App\Providers;
+**Queries that span several models** (dashboards, reports, aggregates) don't
+belong in any single model's repository. Put them in `app/Queries` (see
+`templates/scoping-and-queries.md` §3).
 
-use App\Repositories\Eloquent\InvoiceRepository;
-use App\Repositories\Interfaces\InvoiceRepositoryInterface;
-use Illuminate\Support\ServiceProvider;
+## 4. Data Transfer Object (only when warranted)
 
-class RepositoryServiceProvider extends ServiceProvider
-{
-    public function register(): void
-    {
-        // One bind() per repository.
-        $this->app->bind(InvoiceRepositoryInterface::class, InvoiceRepository::class);
-    }
-}
-```
+Don't create a DTO by default. Choose by situation:
 
-Register it in `bootstrap/providers.php`:
+| Situation | Input passed to the Action |
+| --- | --- |
+| Partial update (PATCH) of plain columns | `$request->validated()`: absent keys are simply untouched, no null-handling needed |
+| Create with a few fields that map 1:1 to columns | `$request->validated()` is fine |
+| Many fields, input needs transforming/typing, or the Action is also called from jobs, commands or seeders | A DTO built by the Form Request's `toData()` |
+| Project already uses `spatie/laravel-data` | A Data class instead of all of the above |
 
-```php
-use App\Providers\AppServiceProvider;
-use App\Providers\RepositoryServiceProvider;
-
-return [
-    AppServiceProvider::class,
-    RepositoryServiceProvider::class,
-];
-```
-
-## 6. Data Transfer Object (DTO)
-
-Store and Update share one DTO. `toArray()` returns only the keys that were
-actually in the validated input, so a partial update (`sometimes` rules)
-never overwrites untouched columns with `null`.
+The rule that always holds is that only **validated** input crosses into the
+app.
 
 ```php
 namespace App\DataTransferObjects;
 
-readonly class InvoiceData
+use Carbon\CarbonImmutable;
+
+final readonly class InvoiceData
 {
-    /**
-     * @param  list<string>|null  $provided  validated keys present in the input; null means "all fields"
-     */
     public function __construct(
-        public ?int $clientId = null,
-        public ?int $amountCents = null,
-        public ?string $dueDate = null,
-        private ?array $provided = null,
+        public int $clientId,
+        public int $amountCents,
+        public CarbonImmutable $dueDate,
     ) {}
 
-    public static function fromRequest(array $validated): self
+    public function toAttributes(): array
     {
-        return new self(
-            clientId: isset($validated['client_id']) ? (int) $validated['client_id'] : null,
-            amountCents: isset($validated['amount_cents']) ? (int) $validated['amount_cents'] : null,
-            dueDate: $validated['due_date'] ?? null,
-            provided: array_keys($validated),
-        );
-    }
-
-    public function toArray(): array
-    {
-        $attributes = [
+        return [
             'client_id' => $this->clientId,
             'amount_cents' => $this->amountCents,
             'due_date' => $this->dueDate,
         ];
-
-        return $this->provided === null
-            ? $attributes
-            : array_intersect_key($attributes, array_flip($this->provided));
     }
 }
 ```
 
-Split into two DTOs only if the Store and Update shapes really differ.
+The DTO has no nullable "maybe provided" fields. It describes a complete
+input. Partial updates use the validated array instead (see the table).
 
-## 7. Service
+## 5. Actions (one per write use case)
 
-Each method below performs a single write, so none is wrapped in a
-transaction. For a multi-write method (`DB::transaction()` plus events
-dispatched after commit), see `templates/async.md` §5.
+One class, one public `handle()` method, one use case. Controllers, jobs,
+listeners and Artisan commands all call the same Action, so a business rule
+added here applies everywhere.
+
+- **Every write goes through an Action**, even a trivial one. It's one small
+  file, and it's the obvious place to add a rule later.
+- Actions hold business rules, transactions and side-effect dispatch.
+- Actions **persist models they hold** (`$invoice->update()`,
+  `$user->invoices()->create()`), but don't **build queries**
+  (`where`/`join`/`with`). Finding records is a repository or Query concern.
+- When several Actions share domain logic (pricing, tax, totals), extract it
+  into a Service in `app/Services` and inject it. Services are for shared
+  logic, not a per-feature dumping ground.
 
 ```php
-namespace App\Services;
+namespace App\Actions\Invoice;
 
 use App\DataTransferObjects\InvoiceData;
 use App\Enums\InvoiceStatus;
-use App\Filters\InvoiceFilter;
 use App\Models\Invoice;
-use App\Repositories\Interfaces\InvoiceRepositoryInterface;
-use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use App\Models\User;
 
-class InvoiceService
+final class CreateInvoice
 {
-    public function __construct(
-        private readonly InvoiceRepositoryInterface $invoices,
-    ) {}
-
-    public function list(int $userId, InvoiceFilter $filter, ?int $perPage): LengthAwarePaginator
+    public function handle(User $user, InvoiceData $data): Invoice
     {
-        return $this->invoices->paginateForUser($userId, $filter, $perPage);
-    }
-
-    public function createInvoice(int $userId, InvoiceData $data): Invoice
-    {
-        return $this->invoices->create([
-            ...$data->toArray(),
-            'user_id' => $userId,
+        return $user->invoices()->create([
+            ...$data->toAttributes(),
             'status' => InvoiceStatus::Draft,
         ]);
-    }
-
-    public function updateInvoice(Invoice $invoice, InvoiceData $data): Invoice
-    {
-        return $this->invoices->update($invoice, $data->toArray());
-    }
-
-    public function deleteInvoice(Invoice $invoice): bool
-    {
-        return $this->invoices->delete($invoice);
     }
 }
 ```
 
-## 8. Policy
+```php
+namespace App\Actions\Invoice;
+
+use App\Enums\InvoiceStatus;
+use App\Models\Invoice;
+
+final class UpdateInvoice
+{
+    /** @param  array<string, mixed>  $attributes  validated input; omitted keys stay untouched */
+    public function handle(Invoice $invoice, array $attributes): Invoice
+    {
+        $invoice->fill($attributes);
+
+        // Pushing an overdue invoice's due date into the future makes it collectable again.
+        if ($invoice->status === InvoiceStatus::Overdue
+            && $invoice->isDirty('due_date')
+            && $invoice->due_date->isFuture()) {
+            $invoice->status = InvoiceStatus::Pending;
+        }
+
+        $invoice->save();
+
+        return $invoice;
+    }
+}
+```
+
+```php
+namespace App\Actions\Invoice;
+
+use App\Models\Invoice;
+
+final class DeleteInvoice
+{
+    public function handle(Invoice $invoice): void
+    {
+        $invoice->delete();
+    }
+}
+```
+
+Each of these is a single write, so none needs a transaction. For a
+multi-write Action (`DB::transaction()` with side-effects after commit), see
+`templates/async.md` §5.
+
+## 6. Policy
 
 Auto-discovered for `App\Models\Invoice`, so no registration is needed.
 
@@ -332,7 +329,7 @@ class InvoicePolicy
 {
     public function viewAny(User $user): bool
     {
-        return true; // index is scoped to the user's own invoices in the repository
+        return true; // the list itself is owner-scoped in the repository
     }
 
     public function view(User $user, Invoice $invoice): bool
@@ -357,24 +354,24 @@ class InvoicePolicy
 }
 ```
 
-## 9. Form Requests
+## 7. Form Requests (validation only)
 
-`authorize()` is a one-line `can()` call into the Policy.
+Form Requests **only validate**. They have no `authorize()` method. When
+it's absent, Laravel treats the request as authorized, and the real check
+already ran in the controller's `can` middleware (§9), *before* validation.
+That ordering matters, because an unauthorized user should get a 403, not
+a 422 that leaks your validation rules.
 
 ```php
 namespace App\Http\Requests\Invoice;
 
-use App\Models\Invoice;
+use App\DataTransferObjects\InvoiceData;
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
 class StoreInvoiceRequest extends FormRequest
 {
-    public function authorize(): bool
-    {
-        return $this->user()->can('create', Invoice::class);
-    }
-
     public function rules(): array
     {
         return [
@@ -382,6 +379,15 @@ class StoreInvoiceRequest extends FormRequest
             'amount_cents' => ['required', 'integer', 'min:0'],
             'due_date' => ['required', 'date', 'after:today'],
         ];
+    }
+
+    public function toData(): InvoiceData
+    {
+        return new InvoiceData(
+            clientId: (int) $this->validated('client_id'),
+            amountCents: (int) $this->validated('amount_cents'),
+            dueDate: CarbonImmutable::parse($this->validated('due_date')),
+        );
     }
 }
 ```
@@ -394,11 +400,6 @@ use Illuminate\Validation\Rule;
 
 class UpdateInvoiceRequest extends FormRequest
 {
-    public function authorize(): bool
-    {
-        return $this->user()->can('update', $this->route('invoice'));
-    }
-
     public function rules(): array
     {
         return [
@@ -410,7 +411,10 @@ class UpdateInvoiceRequest extends FormRequest
 }
 ```
 
-## 10. API Resource
+Note the owner condition on `exists`. Without it, a user could attach
+another user's client by guessing its id.
+
+## 8. API Resource
 
 ```php
 namespace App\Http\Resources;
@@ -436,90 +440,101 @@ class InvoiceResource extends JsonResource
 }
 ```
 
-## 11. Controller (thin)
+## 9. Controller (thin, authorizes in one place)
 
-Every action authorizes: write actions through their Form Request, and
-read/delete actions through `Gate::authorize()`. (Laravel 11's base controller
-doesn't include `AuthorizesRequests`, so `$this->authorize()` isn't available
-unless the project adds that trait.)
+**All authorization happens in the controller's `middleware()`**, with one
+`can` entry per action. That gives you:
 
-Route model binding is the one sanctioned place where a controller triggers
-a query directly. Any further loading goes through the Service.
+- **one place** to look, and a missing entry is easy to spot in review;
+- it runs **after route model binding and before the Form Request**, so
+  unauthorized users get a 403 before any validation;
+- no split between Form Request `authorize()` and `Gate::authorize()`.
+
+The controller's shape: **reads** call a repository or Query directly,
+because there's no business logic to put in between. **Writes** call an
+Action. Actions and repositories are method-injected, so the constructor
+doesn't grow with every endpoint.
 
 ```php
 namespace App\Http\Controllers\Api;
 
-use App\DataTransferObjects\InvoiceData;
+use App\Actions\Invoice\CreateInvoice;
+use App\Actions\Invoice\DeleteInvoice;
+use App\Actions\Invoice\UpdateInvoice;
 use App\Filters\InvoiceFilter;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Invoice\StoreInvoiceRequest;
 use App\Http\Requests\Invoice\UpdateInvoiceRequest;
 use App\Http\Resources\InvoiceResource;
 use App\Models\Invoice;
-use App\Services\InvoiceService;
+use App\Repositories\InvoiceRepository;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Gate;
+use Illuminate\Routing\Controllers\HasMiddleware;
+use Illuminate\Routing\Controllers\Middleware;
 
-class InvoiceController extends Controller
+class InvoiceController extends Controller implements HasMiddleware
 {
-    public function __construct(private readonly InvoiceService $invoiceService) {}
-
-    public function index(Request $request): JsonResponse
+    public static function middleware(): array
     {
-        Gate::authorize('viewAny', Invoice::class);
+        return [
+            new Middleware('can:viewAny,'.Invoice::class, only: ['index']),
+            new Middleware('can:create,'.Invoice::class, only: ['store']),
+            new Middleware('can:view,invoice', only: ['show']),
+            new Middleware('can:update,invoice', only: ['update']),
+            new Middleware('can:delete,invoice', only: ['destroy']),
+        ];
+    }
 
-        $invoices = $this->invoiceService->list(
-            $request->user()->id,
+    public function index(Request $request, InvoiceRepository $invoices): JsonResponse
+    {
+        $page = $invoices->paginateFor(
+            $request->user(),
             new InvoiceFilter($request->query()),
             $request->integer('per_page') ?: null,
         );
 
-        return $this->paginatedResponse($invoices, InvoiceResource::class);
+        return $this->paginatedResponse($page, InvoiceResource::class);
     }
 
     public function show(Invoice $invoice): JsonResponse
     {
-        Gate::authorize('view', $invoice);
-
         return $this->successResponse(new InvoiceResource($invoice));
     }
 
-    public function store(StoreInvoiceRequest $request): JsonResponse
+    public function store(StoreInvoiceRequest $request, CreateInvoice $createInvoice): JsonResponse
     {
-        $invoice = $this->invoiceService->createInvoice(
-            $request->user()->id,
-            InvoiceData::fromRequest($request->validated()),
-        );
+        $invoice = $createInvoice->handle($request->user(), $request->toData());
 
         return $this->successResponse(new InvoiceResource($invoice), 'Invoice created.', 201);
     }
 
-    public function update(UpdateInvoiceRequest $request, Invoice $invoice): JsonResponse
+    public function update(UpdateInvoiceRequest $request, Invoice $invoice, UpdateInvoice $updateInvoice): JsonResponse
     {
-        $invoice = $this->invoiceService->updateInvoice(
-            $invoice,
-            InvoiceData::fromRequest($request->validated()),
-        );
+        $invoice = $updateInvoice->handle($invoice, $request->validated());
 
         return $this->successResponse(new InvoiceResource($invoice), 'Invoice updated.');
     }
 
-    public function destroy(Invoice $invoice): JsonResponse
+    public function destroy(Invoice $invoice, DeleteInvoice $deleteInvoice): JsonResponse
     {
-        Gate::authorize('delete', $invoice);
-
-        $this->invoiceService->deleteInvoice($invoice);
+        $deleteInvoice->handle($invoice);
 
         return $this->successResponse(message: 'Invoice deleted.');
     }
 }
 ```
 
-`successResponse()` and `paginatedResponse()` come from the base
-`Controller` through the `ApiResponser` trait (`templates/http-envelope.md`).
+Route model binding is the one sanctioned place where a controller triggers
+a query directly. `successResponse()` and `paginatedResponse()` come from
+the base `Controller` through the `ApiResponser` trait
+(`templates/http-envelope.md`).
 
-## 12. Routes
+For a custom action (`POST /invoices/{invoice}/send`), add a Policy method
+and a matching `can` entry. A single-action controller with `__invoke` works
+the same way.
+
+## 10. Routes
 
 In `routes/api.php`. On a fresh Laravel 11+ app, run `php artisan install:api` first.
 
@@ -532,7 +547,7 @@ Route::middleware('auth:sanctum')->group(function () {
 });
 ```
 
-## 13. Config file for tunable values
+## 11. Config file for tunable values
 
 Lives in `config/invoices.php`. Any number or string that could differ
 between environments, or that more than one class reads, belongs here:
@@ -550,3 +565,33 @@ return [
 If the project already has a cross-feature file (for example `config/api.php`
 holding page-size caps for every endpoint), add the values there instead of
 creating a near-duplicate per-feature file.
+
+## 12. Optional: repository interface
+
+Add an interface **only when a second implementation actually exists or is
+planned**. Examples: data that lives in an external API in one environment
+and in the database in another, or a swappable search backend. "Easier to
+mock" isn't a reason. Test against the real database instead
+(`templates/testing.md`).
+
+When it's warranted:
+
+```php
+namespace App\Repositories\Contracts;
+
+interface ProductCatalog
+{
+    public function findBySku(string $sku): ?ProductData;
+}
+```
+
+```php
+// AppServiceProvider::register()
+$this->app->bind(ProductCatalog::class, config('catalog.driver') === 'erp'
+    ? ErpProductCatalog::class
+    : EloquentProductCatalog::class);
+```
+
+Callers type-hint the interface. If the project already uses interfaces for
+every repository, keep doing so for consistency, as Step 0 in SKILL.md
+says. Don't strip them out unasked.

@@ -4,12 +4,12 @@
 
 1. `QueryFilter` base class
 2. Feature filter (allowlisted params and sort columns)
-3. Wiring: controller → service → repository
+3. Wiring: controller → repository
 4. Caching in the repository
 
 ## 1. `QueryFilter` base class
 
-Filters take the plain query-string array, not the `Request`, so Services
+Filters take the plain query-string array, not the `Request`, so Actions
 and Repositories never depend on HTTP. Only params named in `$filters` are
 applied. Anything else in the query string is ignored. That includes method
 names like `apply`, which would otherwise be callable from the URL.
@@ -103,30 +103,32 @@ scans the whole table.
 
 ## 3. Wiring
 
-The controller passes the query array and an optional page size. It doesn't
-know which params exist:
+The controller passes the user, the query array and an optional page size.
+It doesn't know which params exist. A list is a read, so it calls the
+repository directly, with no Action in between:
 
 ```php
-$invoices = $this->invoiceService->list(
-    $request->user()->id,
+$page = $invoices->paginateFor(
+    $request->user(),
     new InvoiceFilter($request->query()),
     $request->integer('per_page') ?: null,
 );
 
-return $this->paginatedResponse($invoices, InvoiceResource::class);
+return $this->paginatedResponse($page, InvoiceResource::class);
 ```
 
-The repository applies the filter to an **Eloquent** builder (`Invoice::query()`,
-not `->getQuery()`, which returns a base query builder and drops eager loads).
-It also caps the page size from config:
+The repository scopes to the owner first, then applies the filter to an
+**Eloquent** builder (`Invoice::query()`, not `->getQuery()`, which returns
+a base query builder and drops eager loads and scopes). It also caps the
+page size from config:
 
 ```php
-public function paginateForUser(int $userId, QueryFilter $filter, ?int $perPage = null): LengthAwarePaginator
+public function paginateFor(User $user, QueryFilter $filter, ?int $perPage = null): LengthAwarePaginator
 {
     $max = (int) config('invoices.max_per_page');
     $perPage = $perPage > 0 ? min($perPage, $max) : (int) config('invoices.default_per_page');
 
-    $query = Invoice::query()->with('client')->where('user_id', $userId);
+    $query = Invoice::query()->ownedBy($user)->with('client');
 
     return $filter->apply($query)->paginate($perPage);
 }
@@ -137,53 +139,71 @@ missing, hence the `?: null` in the controller and the `> 0` guard here.
 
 ## 4. Caching in the repository
 
-Cache single records by key and forget the key on every write:
+Reads are cached in the repository. Writes happen in Actions, which
+shouldn't have to remember which keys to forget. So invalidate from a
+**model observer**, which fires on every write path (Actions, jobs,
+tinker):
 
 ```php
 use Illuminate\Support\Facades\Cache;
 
-public function findById(int $id): ?Invoice
+// InvoiceRepository
+public function find(int $id): ?Invoice
 {
     return Cache::remember(
-        "invoice:{$id}",
+        self::recordKey($id),
         now()->addMinutes((int) config('invoices.cache_ttl_minutes')),
         fn () => Invoice::query()->find($id),
     );
 }
 
-public function update(Invoice $invoice, array $data): Invoice
+public static function recordKey(int $id): string
 {
-    $invoice->update($data);
-    $this->forget($invoice);
-
-    return $invoice->fresh();
-}
-
-public function delete(Invoice $invoice): bool
-{
-    $deleted = (bool) $invoice->delete();
-    $this->forget($invoice);
-
-    return $deleted;
-}
-
-private function forget(Invoice $invoice): void
-{
-    Cache::forget("invoice:{$invoice->id}");
-
-    // Only valid on a tag-capable store (redis, memcached); see below.
-    // Cache::tags(['invoices'])->flush();
+    return "invoice:{$id}";
 }
 ```
+
+```php
+namespace App\Observers;
+
+use App\Models\Invoice;
+use App\Repositories\InvoiceRepository;
+use Illuminate\Support\Facades\Cache;
+
+class InvoiceCacheObserver
+{
+    public function saved(Invoice $invoice): void
+    {
+        $this->forget($invoice);
+    }
+
+    public function deleted(Invoice $invoice): void
+    {
+        $this->forget($invoice);
+    }
+
+    private function forget(Invoice $invoice): void
+    {
+        Cache::forget(InvoiceRepository::recordKey($invoice->id));
+
+        // Only valid on a tag-capable store (redis, memcached); see below.
+        // Cache::tags(['invoices'])->flush();
+    }
+}
+```
+
+Attach it with `#[ObservedBy(InvoiceCacheObserver::class)]` on the model.
+Observers **don't fire for mass updates** (`Invoice::query()->where(...)->update()`).
+Any Action doing a bulk update must forget the affected keys itself.
 
 Only cache lists after measuring that they're actually slow, and only on a
 cache store that supports tags. The `file` and `database` stores throw an
 exception on `Cache::tags()`. Without tags you can't reliably invalidate every
 filtered/paginated variant. The key must include everything that changes the
-result: user, filters, page and page size.
+result: owner/tenant, filters, page and page size.
 
 ```php
-$key = "invoice:list:{$userId}:{$filter->cacheKey()}:p{$page}:n{$perPage}";
+$key = "invoice:list:{$user->id}:{$filter->cacheKey()}:p{$page}:n{$perPage}";
 
 return Cache::tags(['invoices'])->remember($key, $ttl, fn () => /* query */);
 ```

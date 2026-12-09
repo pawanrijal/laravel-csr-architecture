@@ -6,7 +6,7 @@ Match the project: if `tests/` uses PHPUnit classes, translate these.
 
 1. Pest setup note
 2. Factory with named states
-3. Service test with a mocked repository
+3. Action test (real database)
 4. Feature test: happy path + main failures
 5. Asserting events / jobs / notifications
 6. Architecture tests
@@ -62,33 +62,44 @@ class InvoiceFactory extends Factory
 
 Usage: `Invoice::factory()->for($user)->overdue()->create();`
 
-## 3. Service test with a mocked repository
+## 3. Action test (real database)
 
-Covers business rules without HTTP. Lives in `tests/Feature/Services/` (or
-any directory that boots Laravel) so Mockery expectations are verified on teardown.
+Test business rules by calling the Action against a real (SQLite or test)
+database with `RefreshDatabase`. It's nearly as fast as mocking, and it
+tests behaviour (what ended up in the database) rather than which methods
+were called. Lives in `tests/Feature/Actions/`.
 
 ```php
-use App\DataTransferObjects\InvoiceData;
+use App\Actions\Invoice\UpdateInvoice;
 use App\Enums\InvoiceStatus;
 use App\Models\Invoice;
-use App\Repositories\Interfaces\InvoiceRepositoryInterface;
-use App\Services\InvoiceService;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 
-it('creates a draft invoice owned by the given user', function () {
-    $repository = Mockery::mock(InvoiceRepositoryInterface::class);
-    $repository->shouldReceive('create')
-        ->once()
-        ->withArgs(fn (array $data) => $data['user_id'] === 42 && $data['status'] === InvoiceStatus::Draft)
-        ->andReturn(new Invoice(['user_id' => 42, 'amount_cents' => 10_000]));
+uses(RefreshDatabase::class);
 
-    $service = new InvoiceService($repository);
-    $data = new InvoiceData(clientId: 7, amountCents: 10_000, dueDate: '2030-01-01');
+it('moves an overdue invoice back to pending when its due date is pushed out', function () {
+    $invoice = Invoice::factory()->overdue()->create();
 
-    $invoice = $service->createInvoice(42, $data);
+    $updated = app(UpdateInvoice::class)->handle($invoice, [
+        'due_date' => now()->addWeek()->toDateString(),
+    ]);
 
-    expect($invoice->user_id)->toBe(42);
+    expect($updated->status)->toBe(InvoiceStatus::Pending)
+        ->and($invoice->fresh()->status)->toBe(InvoiceStatus::Pending);
+});
+
+it('leaves omitted fields untouched on a partial update', function () {
+    $invoice = Invoice::factory()->create(['amount_cents' => 10_000]);
+
+    app(UpdateInvoice::class)->handle($invoice, ['due_date' => now()->addDays(3)->toDateString()]);
+
+    expect($invoice->fresh()->amount_cents)->toBe(10_000);
 });
 ```
+
+Mock only true external boundaries (payment gateways, third-party HTTP),
+using `Http::fake()` or a fake bound in the container. Don't mock your own
+repositories.
 
 ## 4. Feature test
 
@@ -138,6 +149,25 @@ it("does not let a user delete someone else's invoice", function () {
         ->deleteJson("/api/invoices/{$invoice->id}")
         ->assertForbidden();
 });
+
+it("never lists another user's invoices", function () {
+    $user = User::factory()->create();
+    Invoice::factory()->for($user)->create();
+    Invoice::factory()->create();
+
+    $this->actingAs($user)
+        ->getJson('/api/invoices')
+        ->assertOk()
+        ->assertJsonCount(1, 'data');
+});
+
+it('checks authorization before validation', function () {
+    $invoice = Invoice::factory()->create();
+
+    $this->actingAs(User::factory()->create())
+        ->patchJson("/api/invoices/{$invoice->id}", ['amount_cents' => -5])
+        ->assertForbidden(); // not 422
+});
 ```
 
 ## 5. Asserting events / jobs / notifications
@@ -145,11 +175,12 @@ it("does not let a user delete someone else's invoice", function () {
 Assert that the side-effect was dispatched, and test its own logic separately.
 
 ```php
+use App\Actions\Invoice\MarkInvoiceAsPaid;
+use App\Actions\Invoice\NotifyInvoiceOverdue;
 use App\Events\InvoicePaid;
 use App\Jobs\GenerateInvoicePdf;
 use App\Models\Invoice;
 use App\Notifications\InvoiceOverdueNotification;
-use App\Services\InvoicePaymentService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Notification;
@@ -162,7 +193,7 @@ it('fires InvoicePaid and queues the PDF when an invoice is paid', function () {
     Queue::fake();
     $invoice = Invoice::factory()->create();
 
-    app(InvoicePaymentService::class)->markAsPaid($invoice, 'ref-123');
+    app(MarkInvoiceAsPaid::class)->handle($invoice, 'ref-123');
 
     Event::assertDispatched(InvoicePaid::class);
     Queue::assertPushed(GenerateInvoicePdf::class);
@@ -172,7 +203,7 @@ it('notifies the owner when an invoice is overdue', function () {
     Notification::fake();
     $invoice = Invoice::factory()->overdue()->create();
 
-    app(InvoicePaymentService::class)->notifyOverdue($invoice);
+    app(NotifyInvoiceOverdue::class)->handle($invoice);
 
     Notification::assertSentTo($invoice->user, InvoiceOverdueNotification::class);
 });
@@ -186,6 +217,8 @@ controller, because that only imports `App\Models\Invoice`. Treat these
 tests as a safety net, not a replacement for review.
 
 ```php
+use Illuminate\Routing\Controllers\HasMiddleware;
+
 arch('controllers do not use the DB facade or query builders directly')
     ->expect('App\Http\Controllers')
     ->not->toUse([
@@ -194,8 +227,13 @@ arch('controllers do not use the DB facade or query builders directly')
         'Illuminate\Database\Query\Builder',
     ]);
 
-arch('services do not know about HTTP')
-    ->expect('App\Services')
+arch('API controllers declare their authorization middleware')
+    ->expect('App\Http\Controllers\Api')
+    ->classes()
+    ->toImplement(HasMiddleware::class);
+
+arch('actions, services, queries and repositories do not know about HTTP')
+    ->expect(['App\Actions', 'App\Services', 'App\Queries', 'App\Repositories'])
     ->not->toUse([
         'Illuminate\Http\Request',
         'Illuminate\Http\JsonResponse',
@@ -203,24 +241,39 @@ arch('services do not know about HTTP')
         'Illuminate\Support\Facades\Response',
     ]);
 
-arch('repository contracts are interfaces')
-    ->expect('App\Repositories\Interfaces')
-    ->toBeInterfaces();
+arch('actions are final and expose handle()')
+    ->expect('App\Actions')
+    ->classes()
+    ->toBeFinal()
+    ->toHaveMethod('handle');
 
-arch('repository implementations are suffixed Repository')
-    ->expect('App\Repositories\Eloquent')
+arch('queries and repositories are read-only: no events, jobs or notifications')
+    ->expect(['App\Queries', 'App\Repositories'])
+    ->not->toUse([
+        'Illuminate\Support\Facades\Event',
+        'Illuminate\Support\Facades\Notification',
+        'Illuminate\Support\Facades\Bus',
+    ]);
+
+arch('repositories are suffixed Repository')
+    ->expect('App\Repositories')
     ->classes()
     ->toHaveSuffix('Repository');
 
-arch('repositories do not dispatch events or notifications')
-    ->expect('App\Repositories')
-    ->not->toUse(['Illuminate\Support\Facades\Event', 'Illuminate\Support\Facades\Notification']);
+arch('queries are suffixed Query')
+    ->expect('App\Queries')
+    ->classes()
+    ->toHaveSuffix('Query');
+```
 
-// toImplement() needs concrete interface names, not a namespace. So check
-// the container instead: this fails if an interface has no bind().
-it('binds every repository interface', function () {
-    foreach (glob(app_path('Repositories/Interfaces/*.php')) as $file) {
-        $interface = 'App\\Repositories\\Interfaces\\'.basename($file, '.php');
+Only if the project uses repository interfaces (`templates/core.md` §12),
+add a binding check. `toImplement()` needs concrete interface names, not a
+namespace, so check the container instead:
+
+```php
+it('binds every repository contract', function () {
+    foreach (glob(app_path('Repositories/Contracts/*.php')) as $file) {
+        $interface = 'App\\Repositories\\Contracts\\'.basename($file, '.php');
 
         expect(app($interface))->toBeInstanceOf($interface);
     }

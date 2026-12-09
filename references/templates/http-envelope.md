@@ -206,5 +206,5 @@ class InsufficientStockException extends BusinessRuleException
 }
 ```
 
-Throw from a Service, never from a controller:
+Throw from an Action (or a shared Service), never from a controller:
 `throw new InsufficientStockException("Not enough stock for SKU {$sku}.");`

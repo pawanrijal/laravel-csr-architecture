@@ -5,22 +5,83 @@ the current task needs.
 
 **Contents**
 
-1. Events, notifications & queued jobs
-2. Query/Filter objects & pagination
-3. Response envelope & error codes
-4. Transactions
-5. Caching
-6. Logging
-7. Eager loading & indexes
-8. Configuration, enums & constants
-9. Testing
-10. Architecture tests
-11. Situational conventions
-12. Laravel 10 and earlier
+1. Layers: Actions, Services, Repositories, Queries
+2. Authorization in one place
+3. Owner & tenant scoping
+4. Events, notifications & queued jobs
+5. Query/Filter objects & pagination
+6. Response envelope & error codes
+7. Transactions
+8. Caching
+9. Logging
+10. Eager loading & indexes
+11. Configuration, enums & constants
+12. Testing
+13. Architecture tests
+14. Situational conventions
+15. Laravel 10 and earlier
 
-## 1. Events, notifications & queued jobs
+## 1. Layers: Actions, Services, Repositories, Queries
 
-These keep the Service focused on the core transaction by moving
+| Class | Owns | Called by |
+| --- | --- | --- |
+| **Action** (`app/Actions/{Feature}/{Verb}{Noun}`) | One write use case: rules, transaction, side-effects | Controllers, jobs, listeners, commands |
+| **Service** (`app/Services`) | Domain logic **shared by several Actions** (pricing, tax, totals, a third-party client wrapper) | Actions, listeners, jobs |
+| **Repository** (`app/Repositories/{Model}Repository`) | Read paths for **one model**: scoping, eager loads, filters, caching | Controllers (reads), Actions (lookups) |
+| **Query** (`app/Queries/{Name}Query`) | One read that **spans models** or returns aggregates | Controllers, exports, jobs |
+
+**Why Actions instead of one service per feature.** A per-feature service
+collects every use case (`create`, `update`, `markAsPaid`, `export`,
+`duplicate`...) until it's hundreds of lines with a dozen dependencies. An
+Action is one use case, found by name, with only the dependencies it needs.
+
+**Where the query boundary really is.** Actions receive models and may
+persist them (`save`, `update`, `delete`, `relation()->create()`) and read
+their already-loaded relationships. What they must not do is **build
+queries** (`where`, `join`, `with`, `DB::`). Finding records belongs in a
+repository or Query. Reviewers enforce this line. Don't argue about
+`$invoice->update()`.
+
+**Why repositories are concrete by default.** With one Eloquent
+implementation, an interface adds two files and a binding per model while
+hiding nothing, because repositories return Eloquent models anyway. Mocking
+them tests implementation details. Add an interface when a second
+implementation is real (`templates/core.md` §12). In a project that already
+uses interfaces everywhere, keep the existing convention.
+
+**Why DTOs are opt-in.** A hand-written DTO for every request means touching
+seven places to add one field, and partial updates need awkward "was this
+provided?" tracking. Use the validated array for plain-column writes, and a
+DTO (via `FormRequest::toData()`) when input is large, needs typing, or comes
+from non-HTTP callers. Or use `spatie/laravel-data` if the project has it.
+
+## 2. Authorization in one place
+
+Each API controller implements `HasMiddleware`, and its `middleware()` lists
+one `can:` entry per action. Form Requests don't define `authorize()`.
+
+- One place to audit, and the arch test can require `HasMiddleware`.
+- Runs after route model binding and before Form Request validation, so an
+  unauthorized user gets a 403 rather than a 422 revealing the rules.
+- Non-HTTP entry points (jobs, commands) are trusted callers and don't
+  re-authorize. If an Action can be reached by a less-trusted path, call
+  `Gate::forUser($user)->authorize()` inside it and say why.
+
+If a project consistently uses Form Request `authorize()` instead, keep it.
+The rule is **one mechanism per project**, not this specific one.
+
+## 3. Owner & tenant scoping
+
+Scoping lives in one trait per model (`OwnedByUser` local scope, or
+`BelongsToTenant` global scope that fails closed), never as hand-typed
+`where('user_id', ...)`. The owner/tenant column isn't fillable. `exists` and
+`unique` rules, cache keys and composite indexes all include it. Jobs carry
+the tenant id explicitly. Details and templates are in
+`templates/scoping-and-queries.md`.
+
+## 4. Events, notifications & queued jobs
+
+These keep the Action focused on the core transaction by moving
 side-effects into their own classes.
 
 | Tool                 | Use for                                                                                     |
@@ -29,8 +90,8 @@ side-effects into their own classes.
 | **Notification**     | A user-facing message across channels (mail, database, SMS, Slack)                          |
 | **Job**              | Work that is slow, unreliable (third-party API) or heavy, and shouldn't block the response  |
 
-- **Dispatch from the Service, never the Controller**, as the last step.
-- **After commit.** If the Service method runs in a transaction, side-effects
+- **Dispatch from the Action, never the Controller**, as the last step.
+- **After commit.** If the Action runs in a transaction, side-effects
   must wait for the commit. Use `ShouldDispatchAfterCommit` on events, and
   `->afterCommit()` on jobs and notifications. Otherwise a queued listener can
   read uncommitted data, or act on a write that was rolled back.
@@ -39,7 +100,7 @@ side-effects into their own classes.
 - **Anything that does real work implements `ShouldQueue`.** That covers
   calling an API, generating a file, sending mail or SMS, and touching many
   rows. When building a feature like this, queue it by default and say so.
-- **Keep `handle()` thin.** Call a Service method so the logic is testable without a queue.
+- **Keep `handle()` thin.** Call an Action so the logic is testable without a queue, and the same rules apply whether the work came from HTTP, a job or a command.
 - **Idempotency.** Jobs retry. Guard against double execution with unique
   constraints, checks on existing state, or `ShouldBeUnique`.
 - **Laravel 11+ discovers listeners automatically.** Don't also list them
@@ -47,14 +108,14 @@ side-effects into their own classes.
 
 Templates: `templates/async.md`.
 
-## 2. Query/Filter objects & pagination
+## 5. Query/Filter objects & pagination
 
 Use these for any list endpoint with several optional filters or sorts, so
 the repository doesn't grow `if ($request->has(...))` chains:
 
 - One `{Feature}Filter` per model that needs it, extending `QueryFilter`.
-- The filter receives the **query array**, not the `Request`, so Services
-  and Repositories stay free of HTTP.
+- The filter receives the **query array**, not the `Request`, so
+  repositories stay free of HTTP.
 - **Allowlist**: an explicit `$filters` list of accepted params, and an
   explicit list of sortable columns. Unknown params are ignored, not errors.
   Never call a method just because its name appears in the query string, and
@@ -67,7 +128,7 @@ the repository doesn't grow `if ($request->has(...))` chains:
 
 Templates: `templates/lists-and-caching.md`.
 
-## 3. Response envelope & error codes
+## 6. Response envelope & error codes
 
 Every endpoint returns the same top-level shape:
 
@@ -92,19 +153,20 @@ Every endpoint returns the same top-level shape:
 
 Templates: `templates/http-envelope.md`.
 
-## 4. Transactions
+## 7. Transactions
 
-A Service method that performs **more than one write** must wrap them in
-`DB::transaction()`. That means two or more create/update/delete calls, on
-one repository or several, or a single call that writes related rows.
+An Action that performs **more than one write** must wrap them in
+`DB::transaction()`. That means two or more create/update/delete calls,
+on one model or several, or a single call that writes related rows.
 Don't wrap reads or true single writes in a transaction. Dispatch
-side-effects after commit (§1).
+side-effects after commit (§4).
 
 Template: `templates/async.md` §5.
 
-## 5. Caching
+## 8. Caching
 
-- **Caching lives in the Repository.** The Service doesn't know whether a read was cached.
+- **Caching lives in the Repository.** Callers don't know whether a read was cached.
+- **Invalidate from a model observer**, not from each Action, so no write path forgets it. Bulk `query()->update()` skips observers, so forget those keys explicitly.
 - **Keys**: `{model}:{id}` for records, and
   `{model}:list:{scope}:{filter hash}:p{page}:n{perPage}` for lists. Always
   include every input that changes the result.
@@ -115,18 +177,18 @@ Template: `templates/async.md` §5.
   review as readily as missing caching.
 - **TTL from config**, never a bare number.
 
-## 6. Logging
+## 9. Logging
 
-- **Business events**, logged from the Service:
+- **Business events**, logged from the Action:
   `Log::info('invoice.paid', ['invoice_id' => …, 'user_id' => …])`. Use a
   dot-notation name and IDs/scalars as context. Never log whole models or
   request bodies.
 - **Job failures**: any job doing meaningful work implements `failed(Throwable $e)` and logs there.
 - Read the channel name from config, and make sure it exists in `config/logging.php`.
 
-## 7. Eager loading & indexes
+## 10. Eager loading & indexes
 
-- Any relationship read later (in a Resource, a Service loop or a view) is
+- Any relationship read later (in a Resource, an Action loop or a view) is
   eager loaded in the repository with `with()` or `load()`. A Resource that
   reads `$invoice->client` across a paginated list without `with('client')`
   is an N+1 query.
@@ -139,7 +201,7 @@ Template: `templates/async.md` §5.
   (`['user_id', 'status']`). Leading-wildcard `LIKE '%x%'` can't use a
   B-tree index. Prefer a prefix match or full-text search.
 
-## 8. Configuration, enums & constants
+## 11. Configuration, enums & constants
 
 Every literal with business meaning needs a home:
 
@@ -156,7 +218,7 @@ Every literal with business meaning needs a home:
 Test: if the business rule changed, would this value need editing in more
 than one place, or in `.env`? If so, it needs a home.
 
-## 9. Testing
+## 12. Testing
 
 Write tests where manual testing is tedious or error-prone: money,
 permissions, branching business rules. Don't write them for every CRUD
@@ -164,7 +226,9 @@ endpoint. Skip tests for trivial CRUD unless asked.
 
 - Match the project's framework (Pest or PHPUnit).
 - Factories with named states (`->paid()`, `->overdue()`).
-- Test Service business rules directly, with a mocked repository interface.
+- Test Action business rules directly against a real test database
+  (`RefreshDatabase`). Mock only external boundaries (payment gateways,
+  third-party HTTP), never your own repositories.
 - Add Feature tests for the happy path plus the main failures: validation,
   authorization, and the key business-rule rejection.
 - Tests that touch facades, the container or the database must boot
@@ -172,21 +236,23 @@ endpoint. Skip tests for trivial CRUD unless asked.
 
 Templates: `templates/testing.md`.
 
-## 10. Architecture tests
+## 13. Architecture tests
 
 If the project uses Pest, enforce the layer boundaries with `arch()` in
 `tests/Architecture/`:
 
 - Controllers don't use the DB facade or query builders.
-- Services don't use the HTTP request or response classes.
-- Repository interfaces are interfaces.
-- Every interface is bound in the container.
+- API controllers implement `HasMiddleware`, where authorization lives.
+- Actions, Services, Queries and Repositories don't use HTTP classes.
+- Actions are final and expose `handle()`.
+- Queries and Repositories don't dispatch events, jobs or notifications.
+- If repository interfaces are used, every one is bound in the container.
 
 `arch()` only sees imports. It can't catch `Invoice::where()` in a
 controller, so it complements review rather than replacing it. Run the suite
 after any change that touches layer boundaries.
 
-## 11. Situational conventions
+## 14. Situational conventions
 
 Adopt these when the situation arises, not up front:
 
@@ -199,9 +265,9 @@ Adopt these when the situation arises, not up front:
 - **Model discipline.** Casts, relationships, simple formatting accessors and
   single-condition scopes belong on the Model. Once an accessor encodes a
   business decision ("is this overdue", based on today's date plus a status
-  rule), move it to the Service.
+  rule), move it to an Action or a shared Service.
 
-## 12. Laravel 10 and earlier
+## 15. Laravel 10 and earlier
 
 | Concern                     | Laravel 11+                                     | Laravel 10 and earlier                                          |
 | --------------------------- | ----------------------------------------------- | --------------------------------------------------------------- |
@@ -210,5 +276,6 @@ Adopt these when the situation arises, not up front:
 | Listener registration       | Auto-discovered                                 | `EventServiceProvider::$listen` (unless discovery is enabled)   |
 | Manual policy registration  | `Gate::policy()` in `AppServiceProvider::boot()`| `AuthServiceProvider::$policies`                                |
 | Base controller             | Empty abstract class                            | Extends `Illuminate\Routing\Controller` with `AuthorizesRequests`, so `$this->authorize()` works |
+| Controller middleware       | `implements HasMiddleware` + `static middleware()` | `$this->middleware('can:view,invoice')->only('show')` in the constructor |
 | Model casts                 | `casts()` method                                | `$casts` property                                               |
 | API routes                  | `php artisan install:api`                       | `routes/api.php` exists by default                              |

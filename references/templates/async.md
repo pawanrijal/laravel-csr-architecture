@@ -6,7 +6,7 @@
 2. Listener (queued, one side-effect)
 3. Notification (queued, multi-channel)
 4. Queued Job (with `failed()` logging)
-5. Multi-write Service method: transaction + side-effects after commit
+5. Multi-write Action: transaction + side-effects after commit
 6. Structured business-event logging
 
 ## 1. Event
@@ -147,43 +147,40 @@ class GenerateInvoicePdf implements ShouldQueue
 If retry counts must be tunable without a deploy, set `$this->tries` from
 `config()` in the constructor instead of using the literal.
 
-## 5. Multi-write Service method
+## 5. Multi-write Action
 
 Two writes, so they go in one transaction. Side-effects are dispatched
 **after commit**: the event through `ShouldDispatchAfterCommit`, the job
-through `->afterCommit()`, the notification through `->afterCommit()`. Then
-nothing goes out for a payment that was rolled back.
+through `->afterCommit()`. Then nothing goes out for a payment that was
+rolled back. The Action persists through the models it holds. It doesn't
+need a repository for writes.
 
 ```php
-namespace App\Services;
+namespace App\Actions\Invoice;
 
 use App\Enums\InvoiceStatus;
 use App\Events\InvoicePaid;
+use App\Exceptions\InvoiceAlreadyPaidException;
 use App\Jobs\GenerateInvoicePdf;
 use App\Models\Invoice;
-use App\Notifications\InvoiceOverdueNotification;
-use App\Repositories\Interfaces\InvoiceRepositoryInterface;
-use App\Repositories\Interfaces\PaymentRepositoryInterface;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
-class InvoicePaymentService
+final class MarkInvoiceAsPaid
 {
-    public function __construct(
-        private readonly InvoiceRepositoryInterface $invoices,
-        private readonly PaymentRepositoryInterface $payments,
-    ) {}
-
-    public function markAsPaid(Invoice $invoice, string $reference): Invoice
+    public function handle(Invoice $invoice, string $reference): Invoice
     {
+        if ($invoice->status === InvoiceStatus::Paid) {
+            throw new InvoiceAlreadyPaidException("Invoice {$invoice->id} is already paid.");
+        }
+
         $invoice = DB::transaction(function () use ($invoice, $reference) {
-            $this->payments->create([
-                'invoice_id' => $invoice->id,
+            $invoice->payments()->create([
                 'amount_cents' => $invoice->amount_cents,
                 'reference' => $reference,
             ]);
 
-            $invoice = $this->invoices->update($invoice, ['status' => InvoiceStatus::Paid]);
+            $invoice->update(['status' => InvoiceStatus::Paid]);
 
             event(new InvoicePaid($invoice));
             GenerateInvoicePdf::dispatch($invoice)->afterCommit();
@@ -195,13 +192,33 @@ class InvoicePaymentService
 
         return $invoice;
     }
+}
+```
 
-    public function notifyOverdue(Invoice $invoice): void
+`InvoiceAlreadyPaidException` extends `BusinessRuleException`
+(`templates/http-envelope.md`) with code `INVOICE_ALREADY_PAID`. Add a
+unique index on `payments.reference` too, because the status check alone
+doesn't stop two concurrent requests.
+
+A single-write side-effect Action:
+
+```php
+namespace App\Actions\Invoice;
+
+use App\Models\Invoice;
+use App\Notifications\InvoiceOverdueNotification;
+
+final class NotifyInvoiceOverdue
+{
+    public function handle(Invoice $invoice): void
     {
         $invoice->user->notify((new InvoiceOverdueNotification($invoice))->afterCommit());
     }
 }
 ```
+
+Listeners, jobs and scheduled commands call these same Actions. Keep their
+`handle()` methods to "unpack the payload, call the Action".
 
 ## 6. Structured logging
 
